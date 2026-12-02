@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="es">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Importar fish memes</title>
+    <link rel="stylesheet" href="../style.css">
+</head>
+
+<body>
+    <h1>Importar fish memes</h1>
+
+    <div id="sesion">
+        <span id="estado">Cargando...</span>
+        <button id="login-btn" type="button" hidden>Iniciar sesión con Google</button>
+        <button id="importar-btn" type="button" hidden>Importar memes</button>
+        <a href="../">Volver al archivo</a>
+    </div>
+
+    <script type="module">
+        //página para usar en local una sola vez: no se publica en GitHub Pages
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
+        import { getFirestore, collection, getDocs, doc, writeBatch, Timestamp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+        import { getAuth, GoogleAuthProvider, signInWithPopup, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
+        import { firebaseConfig } from "../firebase-config.js";
+        import { memes } from "./memes.js";
+
+        const app = initializeApp(firebaseConfig);
+        const db = getFirestore(app);
+        const auth = getAuth(app);
+
+        const $ = (id) => document.getElementById(id);
+
+        $("importar-btn").textContent = "Importar " + memes.length + " memes";
+
+        onAuthStateChanged(auth, (usuario) => {
+            $("estado").textContent = usuario
+                ? "Los memes se guardarán a nombre de " + (usuario.displayName || usuario.email)
+                : "Inicia sesión para importar los memes";
+            $("login-btn").hidden = !!usuario;
+            $("importar-btn").hidden = !usuario;
+        });
+
+        $("login-btn").addEventListener("click", async () => {
+            try {
+                await signInWithPopup(auth, new GoogleAuthProvider());
+            } catch (error) {
+                $("estado").textContent = "No se ha podido iniciar sesión (" + error.code + ")";
+            }
+        });
+
+        $("importar-btn").addEventListener("click", async () => {
+            $("importar-btn").disabled = true;
+            $("estado").textContent = "Importando...";
+            let hechas = 0;
+
+            try {
+                const uid = auth.currentUser.uid;
+                const ahora = Date.now();
+                //la web ordena por esta fecha: semilla-001 es la más nueva de las semillas, así que sale primero
+                const fecha = (i) => Timestamp.fromMillis(ahora - i * 1000);
+
+                //cada meme tiene un id fijo, así pulsar dos veces no los duplica
+                const actuales = await getDocs(collection(db, "BookList"));
+                const existentes = new Map(actuales.docs.map((d) => [d.id, d.data()]));
+
+                const operaciones = [];
+                let nuevos = 0, completados = 0;
+
+                //la web necesita dos campos para listar un meme: "creado" (para "mis memes")
+                //y "aleatorio" (para la portada). Si falta alguno, el meme no sale, así que se rellena
+                const quefalta = (previo, fechaCreado) => {
+                    const cambios = {};
+                    if (previo.creado === undefined) cambios.creado = fechaCreado;
+                    if (previo.aleatorio === undefined) cambios.aleatorio = Math.random();
+                    return cambios;
+                };
+
+                memes.forEach((meme, i) => {
+                    const id = "semilla-" + String(i + 1).padStart(3, "0");
+                    const previo = existentes.get(id);
+
+                    if (!previo) {
+                        operaciones.push((lote) => lote.set(doc(db, "BookList", id), { ...meme, uid, creado: fecha(i), aleatorio: Math.random() }));
+                        nuevos++;
+                    } else if (previo.uid === uid) {
+                        const cambios = quefalta(previo, fecha(i));
+                        if (Object.keys(cambios).length > 0) {
+                            operaciones.push((lote) => lote.update(doc(db, "BookList", id), cambios));
+                            completados++;
+                        }
+                    }
+                });
+
+                //cualquier otro meme tuyo al que le falte algo también se rellena
+                for (const [id, datos] of existentes) {
+                    if (id.startsWith("semilla-") || datos.uid !== uid) continue;
+
+                    const cambios = quefalta(datos, Timestamp.fromMillis(ahora + 1000));
+                    if (Object.keys(cambios).length > 0) {
+                        operaciones.push((lote) => lote.update(doc(db, "BookList", id), cambios));
+                        completados++;
+                    }
+                }
+
+                //se suben por tandas para no mandar una petición gigante
+                for (let inicio = 0; inicio < operaciones.length; inicio += 400) {
+                    const tanda = operaciones.slice(inicio, inicio + 400);
+                    const lote = writeBatch(db);
+
+                    tanda.forEach((operacion) => operacion(lote));
+
+                    await lote.commit();
+                    hechas += tanda.length;
+                    $("estado").textContent = "Importando... " + hechas + " de " + operaciones.length;
+                }
+
+                $("estado").textContent = "Listo: " + nuevos + " memes nuevos y " + completados + " memes que ya estaban y se han completado";
+            } catch (error) {
+                console.error(error);
+                $("estado").textContent = "Error al importar (" + error.code + "). Hechas " + hechas + "; vuelve a pulsar para seguir";
+            } finally {
+                $("importar-btn").disabled = false;
+            }
+        });
+    </script>
+</body>
+
+</html>

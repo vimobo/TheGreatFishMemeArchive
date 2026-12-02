@@ -1,0 +1,640 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>The great fish meme archive</title>
+    <link rel="stylesheet" href="./style.css">
+</head>
+
+<body>
+    <h1>The great fish meme archive</h1>
+
+    <div id="sesion">
+        <span id="usuarioInfo">No has iniciado sesión</span>
+        <button id="login-btn" type="button">Iniciar sesión con Google</button>
+        <button id="registro-btn" type="button">Registrarse con Google</button>
+        <button id="logout-btn" type="button" hidden>Cerrar sesión</button>
+        <button id="filtro-btn" type="button">Ver favoritos ❤️</button>
+        <button id="mios-btn" type="button">Ver mis memes 🐟</button>
+    </div>
+
+    <div id="formulario">
+
+        <h1>Add a fish meme</h1>
+        <p id="avisoSesion">Inicia sesión con Google para subir memes</p>
+        <div>
+
+            <label for="titulo">Title</label>
+            <input id="titulo" type="text">
+        </div>
+        <div>
+
+            <label for="autor">Author</label>
+            <input id="autor" type="text">
+        </div>
+        <div>
+
+            <label for="img">Img</label>
+            <input id="img" type="text">
+        </div>
+
+        <div>
+
+            <button id="formButton" type="submit">Submit</button>
+        </div>
+
+    </div>
+
+    <div id="lista">
+
+    </div>
+
+    <div id="mas" hidden>
+        <button id="mas-btn" type="button">Ver más</button>
+    </div>
+
+    <div id="visor" role="dialog" aria-modal="true" aria-label="Imagen en grande" hidden>
+        <div id="visor-barra">
+            <button id="visor-cerrar" type="button" aria-label="Cerrar">✕</button>
+        </div>
+        <div id="visor-marco">
+            <img id="visor-img" alt="">
+        </div>
+    </div>
+
+    <div id="formEdit">
+        <div id="formEditFlex">
+            <div>
+
+                <label for="newTitulo">Title</label>
+                <input type="text" id="newTitulo">
+            </div>
+            <div>
+
+                <label for="newAutor">Author</label>
+                <input type="text" id="newAutor">
+            </div>
+            <div>
+
+                <label for="newImg">Img</label>
+                <input type="text" id="newImg">
+            </div>
+            <div id="buttonDiv">
+                <button id="update-btn">Editar</button>
+                <button id="cancel-update-btn">Cancelar</button>
+            </div>
+        </div>
+    </div>
+    <script defer type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
+        import { getFirestore, collection, getDocs, getDoc, addDoc, deleteDoc, doc, updateDoc, setDoc, arrayUnion, arrayRemove, query, where, orderBy, limit, startAfter, documentId, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+        import { getAuth, GoogleAuthProvider, signInWithPopup, getAdditionalUserInfo, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
+        //la configuración vive en un archivo aparte que no se sube a git (ver README)
+        import { firebaseConfig } from "./firebase-config.js";
+
+        //inicializamos firebase
+        const app = initializeApp(firebaseConfig);
+
+        //cargamos la db de firestorm
+        const db = getFirestore(app);
+
+        //login con google
+        const auth = getAuth(app);
+        const provider = new GoogleAuthProvider();
+        provider.setCustomParameters({ prompt: "select_account" });
+
+        //cada lectura de un documento cuenta, así que solo pedimos esta cantidad cada vez
+        const POR_PAGINA = 24;
+
+        let usuario = null;
+        //solo los memes que se han pedido hasta ahora, no todos los de la base de datos
+        let bookList = [];
+        //ids de los memes favoritos del usuario que tiene la sesión abierta
+        let favoritos = new Set();
+        //qué memes se están viendo: "todos", "favoritos" o "mios"
+        let filtro = "todos";
+
+        //estado de las páginas
+        let ultimoDoc = null;       //último meme cargado, desde ahí se pide la siguiente página
+        let idsFavoritos = [];      //favoritos al entrar en ese filtro, se piden por trozos
+        let posFavoritos = 0;
+        let hayMas = false;
+        let cargando = false;
+        let pivote = 0;             //número entre 0 y 1 desde el que empieza el orden aleatorio de esta visita
+        let fase = "arriba";        //"arriba": desde el pivote hasta el final; "abajo": desde el principio; "fin"
+        let falloAlCargar = false;  //si una página falla, paramos de pedir sola hasta que se pulse el botón
+        let version = 0;            //sube al cambiar de filtro para ignorar respuestas que llegan tarde
+
+        const $ = (id) => document.getElementById(id);
+
+        //un meme es tuyo si guarda tu id de usuario
+        const esMio = (libro) => !!usuario && libro?.uid === usuario.uid;
+
+        function haySesion() {
+            if (usuario) return true;
+            alert("Necesitas iniciar sesión con Google");
+            return false;
+        }
+
+        function avisarError(mensaje, error) {
+            console.error(error);
+            alert(mensaje);
+        }
+
+        /* ---------- sesión ---------- */
+
+        //con google el registro y el login son la misma ventana: si la cuenta no existe, firebase la crea
+        async function entrar(quiereRegistrarse) {
+            try {
+                const resultado = await signInWithPopup(auth, provider);
+
+                if (getAdditionalUserInfo(resultado).isNewUser) {
+                    alert("¡Cuenta creada! Bienvenido/a " + resultado.user.displayName);
+                } else if (quiereRegistrarse) {
+                    alert("Ya tenías cuenta, así que hemos iniciado tu sesión");
+                }
+            } catch (error) {
+                //el usuario ha cerrado la ventana, no hace falta avisar
+                if (error.code === "auth/popup-closed-by-user" || error.code === "auth/cancelled-popup-request") return;
+
+                avisarError("No se ha podido iniciar sesión (" + error.code + ")", error);
+            }
+        }
+
+        function actualizarSesion() {
+            $("usuarioInfo").textContent = usuario
+                ? "Hola, " + (usuario.displayName || usuario.email)
+                : "No has iniciado sesión";
+
+            $("login-btn").hidden = !!usuario;
+            $("registro-btn").hidden = !!usuario;
+            $("logout-btn").hidden = !usuario;
+            $("avisoSesion").hidden = !!usuario;
+        }
+
+        onAuthStateChanged(auth, (user) => {
+            usuario = user;
+            favoritos = new Set();
+            actualizarSesion();
+
+            if (!user) {
+                $("formEdit").style.display = "none";
+
+                //sin sesión no hay "mis memes" ni favoritos, volvemos a ver todos
+                if (filtro !== "todos") {
+                    filtro = "todos";
+                    cargarMemes(true);
+                    return;
+                }
+            }
+
+            pintarLibros();
+
+            if (user) cargarFavoritos(user.uid);
+        });
+
+        /* ---------- favoritos ---------- */
+
+        async function cargarFavoritos(uid) {
+            try {
+                const docu = await getDoc(doc(db, "favoritos", uid));
+
+                //si mientras tanto ha cambiado la sesión, ignoramos la respuesta
+                if (usuario?.uid !== uid) return;
+
+                favoritos = new Set(docu.data()?.memes ?? []);
+
+                //si ya estaba abierto el filtro de favoritos, hay que volver a pedirlos
+                if (filtro === "favoritos") {
+                    cargarMemes(true);
+                } else {
+                    pintarLibros();
+                }
+            } catch (error) {
+                avisarError("No se han podido cargar tus favoritos", error);
+            }
+        }
+
+        async function cambiarFavorito(id) {
+            if (!haySesion()) return;
+
+            const uid = usuario.uid;
+            const yaEra = favoritos.has(id);
+
+            try {
+                await setDoc(doc(db, "favoritos", uid), { memes: yaEra ? arrayRemove(id) : arrayUnion(id) }, { merge: true });
+            } catch (error) {
+                avisarError("No se ha podido guardar el favorito", error);
+                return;
+            }
+
+            if (usuario?.uid !== uid) return;
+
+            if (yaEra) {
+                favoritos.delete(id);
+            } else {
+                favoritos.add(id);
+            }
+
+            if (filtro === "favoritos" && yaEra) {
+                //en la vista de favoritos, el que se quita desaparece
+                bookList = bookList.filter((libro) => libro.id !== id);
+                pintarLibros();
+            } else {
+                refrescarTarjeta(id);
+            }
+        }
+
+        /* ---------- filtros ---------- */
+
+        //al pulsar el filtro que ya está puesto volvemos a ver todos
+        function cambiarFiltro(nuevo) {
+            if (filtro === nuevo) {
+                filtro = "todos";
+            } else if (haySesion()) {
+                filtro = nuevo;
+            } else {
+                return;
+            }
+            cargarMemes(true);
+        }
+
+        /* ---------- memes ---------- */
+
+        //pide una página: la primera si reiniciamos, o la siguiente a la última cargada
+        async function pedirPagina() {
+            const memes = collection(db, "BookList");
+
+            if (filtro === "favoritos") {
+                const ids = idsFavoritos.slice(posFavoritos, posFavoritos + POR_PAGINA);
+                let libros = [];
+
+                if (ids.length > 0) {
+                    const snap = await getDocs(query(memes, where(documentId(), "in", ids)));
+                    const porId = new Map(snap.docs.map((d) => [d.id, { ...d.data(), id: d.id }]));
+                    //si algún meme favorito ya se ha borrado, simplemente no sale
+                    libros = ids.map((id) => porId.get(id)).filter(Boolean);
+                }
+
+                return {
+                    libros,
+                    hayMas: posFavoritos + ids.length < idsFavoritos.length,
+                    posFavoritos: posFavoritos + ids.length
+                };
+            }
+
+            //tus memes salen del más nuevo al más viejo, para encontrar enseguida lo último que has subido
+            if (filtro === "mios") {
+                const reglas = [where("uid", "==", usuario.uid), orderBy("creado", "desc")];
+                if (ultimoDoc) reglas.push(startAfter(ultimoDoc));
+
+                const snap = await getDocs(query(memes, ...reglas, limit(POR_PAGINA)));
+
+                return {
+                    libros: snap.docs.map((d) => ({ ...d.data(), id: d.id })),
+                    hayMas: snap.size === POR_PAGINA,
+                    ultimoDoc: snap.docs.at(-1) ?? ultimoDoc
+                };
+            }
+
+            //orden aleatorio: cada meme guarda un número al azar y cada visita empieza por uno distinto.
+            //Primero se recorre desde ese número hasta el final y luego se da la vuelta desde el principio,
+            //así salen todos una sola vez y cada página sigue costando solo sus lecturas
+            const miPivote = pivote;
+            let faseActual = fase;
+            let ultimo = ultimoDoc;
+            const libros = [];
+
+            while (libros.length < POR_PAGINA && faseActual !== "fin") {
+                const faltan = POR_PAGINA - libros.length;
+                const reglas = [where("aleatorio", faseActual === "arriba" ? ">=" : "<", miPivote), orderBy("aleatorio")];
+                if (ultimo) reglas.push(startAfter(ultimo));
+
+                const snap = await getDocs(query(memes, ...reglas, limit(faltan)));
+
+                libros.push(...snap.docs.map((d) => ({ ...d.data(), id: d.id })));
+                if (snap.size > 0) ultimo = snap.docs.at(-1);
+
+                //si no ha llegado a llenar la página es que se ha acabado este tramo
+                if (snap.size < faltan) {
+                    faseActual = faseActual === "arriba" ? "abajo" : "fin";
+                    ultimo = null;
+                }
+            }
+
+            return { libros, hayMas: faseActual !== "fin", ultimoDoc: ultimo, fase: faseActual };
+        }
+
+        async function cargarMemes(reiniciar) {
+            if (reiniciar) {
+                version++;
+                bookList = [];
+                ultimoDoc = null;
+                posFavoritos = 0;
+                idsFavoritos = [...favoritos].reverse();
+                pivote = Math.random();
+                fase = "arriba";
+                hayMas = false;
+                cargando = false;
+                falloAlCargar = false;
+                $("lista").innerHTML = "";
+            }
+
+            if (cargando) return;
+
+            const miVersion = version;
+            cargando = true;
+            actualizarBotonMas();
+
+            try {
+                const pagina = await pedirPagina();
+                if (miVersion !== version) return;
+
+                bookList.push(...pagina.libros);
+                hayMas = pagina.hayMas;
+                if ("ultimoDoc" in pagina) ultimoDoc = pagina.ultimoDoc;
+                if ("fase" in pagina) fase = pagina.fase;
+                if ("posFavoritos" in pagina) posFavoritos = pagina.posFavoritos;
+                cargando = false;
+
+                if (reiniciar) {
+                    pintarLibros();
+                } else {
+                    for (const libro of pagina.libros) $("lista").append(crearTarjeta(libro));
+                    actualizarBotonMas();
+                }
+
+                //si el final de la lista sigue cerca de la pantalla, el vigilante tiene que volver a mirar
+                vigilante.unobserve($("mas"));
+                vigilante.observe($("mas"));
+            } catch (error) {
+                if (miVersion !== version) return;
+                cargando = false;
+                falloAlCargar = true;
+                actualizarBotonMas();
+
+                //"mis memes" ordenados por fecha necesita un índice que se crea con un clic
+                avisarError(error.code === "failed-precondition"
+                    ? "Falta crear un índice en Firestore. Abre la consola del navegador (F12) y pulsa el enlace del error."
+                    : "No se han podido cargar los memes", error);
+            }
+        }
+
+        //scroll infinito: cuando el final de la lista está a punto de verse, pedimos la página siguiente
+        const vigilante = new IntersectionObserver((entradas) => {
+            if (entradas.some((e) => e.isIntersecting) && hayMas && !cargando && !falloAlCargar) cargarMemes(false);
+        }, { rootMargin: "600px" });
+
+        function actualizarBotonMas() {
+            $("mas").hidden = !hayMas;
+            $("mas-btn").disabled = cargando;
+            $("mas-btn").textContent = cargando ? "Cargando..." : "Ver más";
+        }
+
+        function crearBoton(texto, accion) {
+            const boton = document.createElement("button");
+            boton.type = "button";
+            boton.textContent = texto;
+            boton.addEventListener("click", accion);
+            return boton;
+        }
+
+        function crearTarjeta(libro) {
+            const esFavorito = favoritos.has(libro.id);
+
+            const tarjeta = document.createElement("div");
+            tarjeta.className = "libro";
+            tarjeta.dataset.id = libro.id;
+
+            const imagen = document.createElement("img");
+            //las imágenes se descargan según se va bajando por la página
+            imagen.loading = "lazy";
+            imagen.src = libro.img;
+            imagen.alt = "";
+            imagen.addEventListener("click", () => abrirVisor(libro));
+            //también se puede abrir con el teclado
+            imagen.tabIndex = 0;
+            imagen.setAttribute("role", "button");
+            imagen.setAttribute("aria-label", "Ver en grande");
+            imagen.addEventListener("keydown", (evento) => {
+                if (evento.key === "Enter" || evento.key === " ") {
+                    evento.preventDefault();
+                    abrirVisor(libro);
+                }
+            });
+
+            const corazon = crearBoton(esFavorito ? "❤️" : "🤍", () => cambiarFavorito(libro.id));
+            corazon.className = "corazon";
+            corazon.title = esFavorito ? "Quitar de favoritos" : "Guardar en favoritos";
+
+            const titulo = String(libro.titulo ?? "").trim();
+            const autor = String(libro.autor ?? "").trim();
+
+            //usamos append en vez de innerHTML para que nadie pueda colar código en el título o el autor
+            //si no hay título o autor, esa línea no se pinta
+            const texto = document.createElement("div");
+            texto.className = "texto";
+            if (titulo) texto.append(titulo);
+            if (titulo && autor) texto.append(document.createElement("br"));
+            if (autor) texto.append("by: " + autor);
+
+            //los botones van juntos en una fila debajo de la imagen
+            const acciones = document.createElement("div");
+            acciones.className = "acciones";
+            acciones.append(corazon);
+
+            if (esMio(libro)) {
+                acciones.append(
+                    crearBoton("Borrar", () => borrar(libro.id)),
+                    crearBoton("Editar", () => abrirEditar(libro.id))
+                );
+            }
+
+            tarjeta.append(texto, imagen, acciones);
+            return tarjeta;
+        }
+
+        /* ---------- imagen en grande ---------- */
+
+        let ultimoFocoAntesDelVisor = null;
+
+        function abrirVisor(libro) {
+            ultimoFocoAntesDelVisor = document.activeElement;
+
+            $("visor-img").src = libro.img;
+            $("visor-img").alt = String(libro.titulo ?? "").trim();
+            $("visor").hidden = false;
+            //mientras está abierto, la página de detrás no se mueve
+            document.body.style.overflow = "hidden";
+            $("visor-cerrar").focus();
+        }
+
+        function cerrarVisor() {
+            if ($("visor").hidden) return;
+
+            $("visor").hidden = true;
+            $("visor-img").removeAttribute("src");
+            document.body.style.overflow = "";
+            ultimoFocoAntesDelVisor?.focus?.();
+        }
+
+        //cambia solo una tarjeta, sin volver a pintar toda la lista
+        function refrescarTarjeta(id) {
+            const libro = bookList.find((l) => l.id === id);
+            const tarjeta = $("lista").querySelector('[data-id="' + id + '"]');
+            if (libro && tarjeta) tarjeta.replaceWith(crearTarjeta(libro));
+        }
+
+        function pintarLibros() {
+            $("filtro-btn").textContent = filtro === "favoritos" ? "Ver todos" : "Ver favoritos ❤️";
+            $("mios-btn").textContent = filtro === "mios" ? "Ver todos" : "Ver mis memes 🐟";
+            $("lista").innerHTML = "";
+
+            if (bookList.length === 0 && !cargando) {
+                const vacio = document.createElement("p");
+                vacio.textContent = filtro === "mios" ? "Todavía no has subido ningún meme"
+                    : filtro === "favoritos" ? "Todavía no tienes favoritos"
+                        : "Todavía no hay memes";
+                $("lista").append(vacio);
+            }
+
+            for (const libro of bookList) $("lista").append(crearTarjeta(libro));
+
+            actualizarBotonMas();
+        }
+
+        async function aniadirLibro(event) {
+            event.preventDefault();
+            if (!haySesion()) return;
+
+            let libro = {
+                titulo: $("titulo").value.trim(),
+                autor: $("autor").value.trim(),
+                img: $("img").value.trim(),
+                //guardamos quién lo sube para que solo esa persona pueda editarlo o borrarlo
+                uid: usuario.uid
+            };
+
+            //el título y el autor son opcionales, la imagen no
+            if (!libro.img) {
+                alert("Pon la imagen del meme");
+                return;
+            }
+
+            //desactivamos el botón para no subir el mismo meme dos veces
+            $("formButton").disabled = true;
+
+            try {
+                //la fecha ordena "mis memes" (los más nuevos primero) y el número al azar ordena la portada
+                const nuevo = await addDoc(collection(db, "BookList"), { ...libro, creado: serverTimestamp(), aleatorio: Math.random() });
+
+                $("titulo").value = "";
+                $("autor").value = "";
+                $("img").value = "";
+
+                //lo añadimos a la lista que ya tenemos, sin volver a leer nada
+                if (filtro !== "favoritos") {
+                    bookList.unshift({ ...libro, id: nuevo.id });
+                    pintarLibros();
+                }
+            } catch (error) {
+                avisarError("No se ha podido subir el meme", error);
+            } finally {
+                $("formButton").disabled = false;
+            }
+        }
+
+        function esMiMeme(id) {
+            if (!haySesion()) return false;
+            if (esMio(bookList.find((libro) => libro.id === id))) return true;
+            alert("Solo puedes editar o borrar tus memes");
+            return false;
+        }
+
+        async function borrar(id) {
+            if (!esMiMeme(id)) return;
+            if (!confirm("are you sure you want to delete it?")) return;
+
+            try {
+                await deleteDoc(doc(db, "BookList", id));
+
+                bookList = bookList.filter((libro) => libro.id !== id);
+                pintarLibros();
+            } catch (error) {
+                avisarError("No se ha podido borrar el meme", error);
+            }
+        }
+
+        function abrirEditar(id) {
+            if (!esMiMeme(id)) return;
+
+            //los datos ya los tenemos en la lista, no hace falta leerlos otra vez
+            const documento = bookList.find((libro) => libro.id === id);
+
+            $("newTitulo").value = documento.titulo ?? "";
+            $("newAutor").value = documento.autor ?? "";
+            $("newImg").value = documento.img ?? "";
+
+            $("update-btn").onclick = () => editar(id);
+            $("formEdit").style.display = "block";
+        }
+
+        async function editar(id) {
+            if (!esMiMeme(id)) return;
+
+            const cambios = {
+                titulo: $("newTitulo").value,
+                autor: $("newAutor").value,
+                img: $("newImg").value,
+            };
+
+            try {
+                await updateDoc(doc(db, "BookList", id), cambios);
+
+                Object.assign(bookList.find((libro) => libro.id === id), cambios);
+                $("formEdit").style.display = "none";
+                refrescarTarjeta(id);
+            } catch (error) {
+                avisarError("No se ha podido editar el meme", error);
+            }
+        }
+
+        $("formButton").addEventListener("click", aniadirLibro);
+        $("login-btn").addEventListener("click", () => entrar(false));
+        $("registro-btn").addEventListener("click", () => entrar(true));
+        $("logout-btn").addEventListener("click", () => signOut(auth));
+        $("filtro-btn").addEventListener("click", () => cambiarFiltro("favoritos"));
+        $("mios-btn").addEventListener("click", () => cambiarFiltro("mios"));
+        //el botón queda de reserva: si falla una carga, sirve para volver a intentarlo
+        $("mas-btn").addEventListener("click", () => {
+            falloAlCargar = false;
+            cargarMemes(false);
+        });
+        vigilante.observe($("mas"));
+
+        $("visor-cerrar").addEventListener("click", cerrarVisor);
+        //también se cierra tocando el fondo, y con la tecla Esc
+        $("visor").addEventListener("click", (evento) => {
+            if (evento.target === $("visor") || evento.target === $("visor-barra") || evento.target === $("visor-marco")) cerrarVisor();
+        });
+        document.addEventListener("keydown", (evento) => {
+            if ($("visor").hidden) return;
+            if (evento.key === "Escape") cerrarVisor();
+            //con el visor abierto, el foco se queda en la cruz
+            if (evento.key === "Tab") {
+                evento.preventDefault();
+                $("visor-cerrar").focus();
+            }
+        });
+        $("cancel-update-btn").addEventListener("click", () => {
+            $("formEdit").style.display = "none";
+        });
+
+        cargarMemes(true);
+
+    </script>
+</body>
+
+</html>
